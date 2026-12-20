@@ -22,8 +22,6 @@ public static class BlueprintDecompilerUtils
 {
 
     public static TypeMappings? Mappings { get; set; }
-    public static UFunction Function { get; set; }
-    private static readonly Stack<int> _executionFlowStack = new();
 
     public static string GetClassWithPrefix(UStruct? prefixClassStruct)
     {
@@ -238,7 +236,7 @@ public static class BlueprintDecompilerUtils
                 return $"{parametersList[0]}";
             }
             if (functionName.StartsWith("Conv_ObjectToSoftObjectReference") || functionName.StartsWith("Conv_SoftObjPathToSoftObjRef")) return $"TSoftObjectPtr<UObject>({parametersList[0]})";
-            if (functionName.StartsWith("Delay") && parametersList.Count == 3) return $"Delay({parametersList[1]}f);\n{parametersList[2]}";
+            if (functionName.StartsWith("Delay") && parametersList.Count == 3) return $"Delay({parametersList[1]}, {parametersList[2]})";
             if (functionName.StartsWith("Conv_SoftClassPathToSoftClassRef")) return $"TSoftClassPtr<UObject>({parametersList[0]})";
             if (functionName.StartsWith("Conv_ClassToSoftClassReference")) return $"TSoftClassPtr<UObject>(*{parametersList[0]})";
         }
@@ -1486,7 +1484,7 @@ public static class BlueprintDecompilerUtils
                 var target = GetLineExpression(setSet.SetProperty);
                 if (setSet.Elements.Length == 0)
                 {
-                    return $"{target} = TArray {{ }}";
+                    return $"{target} = TSet {{ }}";
                 }
 
                 var values = new List<string>(setSet.Elements.Length);
@@ -1496,7 +1494,7 @@ public static class BlueprintDecompilerUtils
                 }
 
                 var joined = string.Join(", ", values);
-                return $"{target} = TArray {{ {joined} }}";
+                return $"{target} = TSet {{ {joined} }}";
             }
             case EX_SetConst setConst:
             {
@@ -1644,78 +1642,25 @@ public static class BlueprintDecompilerUtils
 
                 return $"Cast<{conversionType}>({target})";
             }
-            case EX_PopExecutionFlowIfNot popExecutionFlowIfNot:
-            {
-                var booleanExpression = GetLineExpression(popExecutionFlowIfNot.BooleanExpression);
-
-                var customStringBuilder = new CustomStringBuilder();
-                customStringBuilder.AppendLine($"if (!{booleanExpression})");
-                customStringBuilder.IncreaseIndentation();
-
-                if (_executionFlowStack.Count == 0)
-                {
-                    customStringBuilder.Append("return");
-                }
-                else
-                {
-                    var target = _executionFlowStack.Pop();
-                    customStringBuilder.Append($"goto Label_{target}");
-                }
-
-                return customStringBuilder.ToString();
-            }
-            case EX_PushExecutionFlow pushExecutionFlow:
-            {
-                var targetIndex = (int)pushExecutionFlow.PushingAddress;
-
-                _executionFlowStack.Push(targetIndex);
-                return "";
-            }
+            // FlowStack belongs to the executing frame. Linear text order cannot
+            // determine the target of a pop after a branch, loop or event entry.
+            case EX_PopExecutionFlowIfNot pop:
+                return $"if (!({GetLineExpression(pop.BooleanExpression)})) jump FlowStack.Pop()";
+            case EX_PushExecutionFlow push:
+                return $"FlowStack.Push(Label_{push.PushingAddress})";
             case EX_PopExecutionFlow:
-            {
-                if (_executionFlowStack.Count == 0)
-                    return "return";
-
-                var target = _executionFlowStack.Pop();
-                return $"goto Label_{target}";
-            }
-            case EX_JumpIfNot jumpIfNot:
-            {
-                var booleanExpression = GetLineExpression(jumpIfNot.BooleanExpression);
-                var customStringBuilder = new CustomStringBuilder();
-                customStringBuilder.AppendLine($"if (!{booleanExpression})");
-                customStringBuilder.IncreaseIndentation();
-                var targetIndex = (int)jumpIfNot.CodeOffset;
-                targetIndex = Array.FindIndex(Function.ScriptBytecode, stmt => stmt.StatementIndex == targetIndex);
-                if (targetIndex >= 0 && targetIndex < Function.ScriptBytecode.Length && (Function.ScriptBytecode[targetIndex] is EX_Return || Function.ScriptBytecode[targetIndex++] is EX_Return))
-                {
-                    customStringBuilder.Append($"return");
-                }
-                else
-                {
-                    customStringBuilder.Append($"goto Label_{jumpIfNot.CodeOffset}");
-                }
-
-                return customStringBuilder.ToString();
-            }
+                return "jump FlowStack.Pop()";
+            case EX_JumpIfNot conditional:
+                return $"if (!({GetLineExpression(conditional.BooleanExpression)})) goto Label_{conditional.CodeOffset}";
             case EX_Assert assertExpr:
             {
                 return $"assert({GetLineExpression(assertExpr.AssertExpression)})";
             }
             case EX_Jump jump:
-            {
-                var targetIndex = (int)jump.CodeOffset;
-                targetIndex = Array.FindIndex(Function.ScriptBytecode, stmt => stmt.StatementIndex == targetIndex);
-                if (targetIndex >= 0 && targetIndex < Function.ScriptBytecode.Length && (Function.ScriptBytecode[targetIndex] is EX_Return || Function.ScriptBytecode[targetIndex++] is EX_Return))
-                {
-                    return "return";
-                }
-
                 return $"goto Label_{jump.CodeOffset}";
-            }
             case EX_SkipOffsetConst skipOffsetConst:
             {
-                return $"goto Label_{skipOffsetConst.Value}";
+                return $"Label_{skipOffsetConst.Value}";
             }
             case EX_ComputedJump computedJump:
             {

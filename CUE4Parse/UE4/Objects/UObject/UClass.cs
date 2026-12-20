@@ -1,6 +1,7 @@
 using CUE4Parse.MappingsProvider;
 using CUE4Parse.UE4.Assets;
 using CUE4Parse.UE4.Assets.Exports;
+using CUE4Parse.UE4.Assets.Objects;
 using CUE4Parse.UE4.Assets.Readers;
 using CUE4Parse.UE4.Kismet;
 using CUE4Parse.UE4.Objects.Engine;
@@ -102,7 +103,7 @@ public class UClass : UStruct
         return null;
     }
 
-    public string DecompileBlueprintToPseudo(UClassCookedMetaData? cookedMetaData = null)
+    public string DecompileBlueprintToPseudo(UClassCookedMetaData? cookedMetaData = null, bool includeDefaultValues = true)
     {
         BlueprintDecompilerUtils.Mappings = this.Owner.Mappings;
         var derivedClass = BlueprintDecompilerUtils.GetClassWithPrefix(this);
@@ -122,7 +123,9 @@ public class UClass : UStruct
         var distinct = new HashSet<string>();
         var variables = new Dictionary<string, EAccessMode>();
 
-        var combined = Properties.Concat(classDefaultObject?.Properties ?? []).Concat(classDefaultObject?.SerializedSparseClassData?.Properties ?? []);
+        var combined = includeDefaultValues
+            ? Properties.Concat(classDefaultObject?.Properties ?? []).Concat(classDefaultObject?.SerializedSparseClassData?.Properties ?? [])
+            : Enumerable.Empty<FPropertyTag>();
         foreach (var property in combined)
         {
             if (!distinct.Add(property.Name.Text)) continue;
@@ -137,7 +140,7 @@ public class UClass : UStruct
             if (variableType is null)
                 continue;
 
-            var value = variableValue is null ? string.Empty : $" = {variableValue}";
+            var value = !includeDefaultValues || variableValue is null ? string.Empty : $" = {variableValue}";
             variables.TryAdd($"{variableType} {property.Name.Text}{value};", property.GetAccessMode());
         }
 
@@ -156,70 +159,53 @@ public class UClass : UStruct
         var totalFuncMapCount = FuncMap.Count;
         if (totalFuncMapCount > 0) stringBuilder.AppendLine();
 
-        var jumpCodeOffsetsMap = new Dictionary<string, List<int>>();
-        foreach (var value in FuncMap.Values.Reverse())
+        var targets = new Dictionary<string, HashSet<int>>();
+        void Mark(string name, int offset)
         {
-            if (!value.TryLoad(out var export) || export is not UFunction function)
+            if (!targets.TryGetValue(name, out var offsets))
+                targets.Add(name, offsets = []);
+            offsets.Add(offset);
+        }
+
+        foreach (var value in FuncMap.Values)
+        {
+            if (!value.TryLoad(out var export) || export is not UFunction { ScriptBytecode: { } code } function)
                 continue;
-            if (function?.ScriptBytecode == null)
-                continue;
-            foreach (var expression in function.ScriptBytecode)
+            foreach (var expression in code)
             {
-                string? label = null;
-                int? offset = null;
+                // Latent callbacks can live on project libraries, not just Engine.Delay.
+                var parameters = expression switch
+                {
+                    EX_FinalFunction call => call.Parameters,
+                    EX_VirtualFunction call => call.Parameters,
+                    _ => null
+                };
+                if (parameters != null)
+                {
+                    foreach (var argument in parameters)
+                    {
+                        if (argument is EX_SkipOffsetConst direct)
+                            Mark(function.Name, (int)direct.Value);
+                        if (argument is EX_StructConst structure)
+                            foreach (var field in structure.Properties.OfType<EX_SkipOffsetConst>())
+                                Mark(function.Name, (int)field.Value);
+                    }
+                }
 
                 switch (expression)
                 {
-                    case EX_Jump jump:
-                        var targetIndex = (int)jump.CodeOffset;
-                        targetIndex = Array.FindIndex(function.ScriptBytecode, stmt => stmt.StatementIndex == targetIndex);
-                        if (targetIndex >= 0 && targetIndex < function.ScriptBytecode.Length && (function.ScriptBytecode[targetIndex] is EX_Return || function.ScriptBytecode[targetIndex++] is EX_Return))
-                        {
-                            break; // prevents Labels that aren't used
-                        }
-                        label = jump.ObjectName;
-                        offset = (int)jump.CodeOffset;
-                        break;
-                    case EX_VirtualFunction final:
-                        label = final.VirtualFunctionName.Text.Split('.').Last().Split('[')[0];
-                        if (final.Parameters is [EX_IntConst intConstVirtual])
-                            offset = intConstVirtual.Value;
-                        break;
-                    case EX_LocalFinalFunction final:
-                        label = final.StackNode.Name.Split('.').Last().Split('[')[0];
-                        if (final.Parameters is [EX_IntConst intConst])
-                            offset = intConst.Value;
-                        break;
-                    case EX_CallMath math:
-                        // creates Labels for Delayed jumps
-                        if (math.StackNode.ToString().Contains("KismetSystemLibrary") && math.StackNode.ToString().Contains("Delay"))
-                        {
-                            foreach (var parameter in math.Parameters)
-                            {
-                                if (parameter is EX_StructConst structConst && structConst.Struct.Name.Contains("LatentActionInfo"))
-                                {
-                                    if (structConst.Properties.FirstOrDefault() is EX_SkipOffsetConst skipOffsetConst)
-                                    {
-                                        var skipOffsetValue = skipOffsetConst.Value;
-                                        offset = (int) skipOffsetValue;
-                                        label = function.Name;
-                                    }
-                                }
-                            }
-                        }
+                    case EX_Jump jump: // includes EX_JumpIfNot
+                        Mark(function.Name, (int)jump.CodeOffset);
                         break;
                     case EX_PushExecutionFlow flow:
-                        label = flow.ObjectPath.ToString().Split('.').Last().Split('[')[0];
-                        offset = (int) flow.PushingAddress;
+                        Mark(function.Name, (int)flow.PushingAddress);
                         break;
-                }
-
-                if (!string.IsNullOrEmpty(label) && offset.HasValue)
-                {
-                    if (!jumpCodeOffsetsMap.TryGetValue(label, out var list))
-                        jumpCodeOffsetsMap[label] = list = [];
-
-                    list.Add(offset.Value);
+                    case EX_VirtualFunction { Parameters: [EX_IntConst entry] } call:
+                        Mark(call.VirtualFunctionName.Text.Split('.').Last().Split('[')[0], entry.Value);
+                        break;
+                    case EX_LocalFinalFunction { Parameters: [EX_IntConst entry] } call:
+                        Mark(call.StackNode.Name.Split('.').Last().Split('[')[0], entry.Value);
+                        break;
                 }
             }
         }
@@ -230,7 +216,6 @@ public class UClass : UStruct
             if (!value.TryLoad(out var export) || export is not UFunction function)
                 continue;
 
-            BlueprintDecompilerUtils.Function = function;
             var parametersList = new List<string>();
 
             var returnType = "void";
@@ -296,17 +281,19 @@ public class UClass : UStruct
             if (function?.ScriptBytecode == null || function?.ScriptBytecode.Length == 0)
             {
                 functionStringBuilder.AppendLine("// No Script Bytecode");
-                stringBuilder.CloseBlock("};");
-                return stringBuilder.ToString();
+                functionStringBuilder.CloseBlock();
+                stringBuilder.AppendLine(functionStringBuilder.ToString());
+                index++;
+                continue;
             }
-            var jumpCodeOffsets = jumpCodeOffsetsMap.TryGetValue(function.Name, out var jumpList) ? jumpList : [];
+            targets.TryGetValue(function.Name, out var jumpCodeOffsets);
             for (int i = 0; i < function.ScriptBytecode.Length; i++)
             {
                 var kismetExpression = function.ScriptBytecode[i];
                 if (kismetExpression is EX_Nothing or EX_NothingInt32 or EX_EndFunctionParms or EX_EndStructConst or EX_EndArray or EX_EndArrayConst or EX_EndSet or EX_EndMap or EX_EndMapConst or EX_EndSetConst or EX_EndOfScript)
                     continue;
 
-                if (jumpCodeOffsets.Contains(kismetExpression.StatementIndex))
+                if (jumpCodeOffsets?.Contains(kismetExpression.StatementIndex) == true)
                     functionStringBuilder.AppendLine($"Label_{kismetExpression.StatementIndex}:");
 
                 var expression = BlueprintDecompilerUtils.GetLineExpression(kismetExpression);
